@@ -16,7 +16,7 @@ const app = express();
 const PORT = Number(process.env.PORT) || 3001;
 
 app.use(cors());
-app.use(express.json({ limit: '2mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 app.get('/api/health', (req, res) => handleHealthRequest(req, res, process.env));
 app.get('/api/auth/config', (req, res) => handleFirebaseConfigRequest(req, res, process.env));

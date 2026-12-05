@@ -27,8 +27,8 @@ export function WelcomeScreen() {
         </h1>
 
         <p className="mx-auto mt-3 max-w-md text-sm leading-relaxed text-slate-600 dark:text-slate-300">
-          Paste any job description, offer letter, or recruiter message below to analyze whether it
-          is{' '}
+          Paste any job description, offer letter, recruiter message, or upload a job poster image
+          below to analyze whether it is{' '}
           <span className="font-semibold text-emerald-600 dark:text-emerald-400">REAL</span> or{' '}
           <span className="font-semibold text-cyan-600 dark:text-cyan-400">FAKE</span> with clear
           tactical reasons.

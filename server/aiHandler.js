@@ -9,13 +9,24 @@ const DEFAULT_BASE_URL = 'https://api.groq.com/openai/v1';
 const DEFAULT_MODEL = 'llama-3.1-8b-instant';
 
 const resolvedModelCache = new Map();
+const resolvedVisionModelCache = new Map();
 
 const NON_CHAT_MODEL_RE = /(whisper|guard|safeguard|tts|embed|rerank|moderation|orpheus|playai|dall-e|distil-whisper)/i;
+const VISION_MODEL_RE = /(llama-4|vision|gpt-4o|gpt-4\.1|gpt-5|gemini|claude|llava|pixtral|qwen.*vl|minicpm-v)/i;
 const PREFERRED_MODEL_ORDER = [
   'llama-3.3-70b-versatile',
   'openai/gpt-oss-120b',
-  'llama-3.1-8b-instant',
+  'qwen/qwen3.8-27b',
   'openai/gpt-oss-20b',
+  'llama-3.1-8b-instant',
+];
+const PREFERRED_VISION_MODEL_ORDER = [
+  'meta-llama/llama-4-scout-17b-16e-instruct',
+  'meta-llama/llama-4-maverick-17b-128e-instruct',
+  'llama-3.2-90b-vision-preview',
+  'llama-3.2-11b-vision-preview',
+  'gpt-4o-mini',
+  'gpt-4o',
 ];
 
 async function discoverAvailableChatModel(config, signal) {
@@ -45,16 +56,44 @@ async function discoverAvailableChatModel(config, signal) {
   }
 }
 
+async function discoverAvailableVisionModel(config, signal) {
+  try {
+    const res = await fetch(`${config.baseUrl}/models`, {
+      method: 'GET',
+      headers: {
+        ...(config.apiKey ? { Authorization: `Bearer ${config.apiKey}` } : {}),
+      },
+      signal,
+    });
+    if (!res.ok) return { selected: null, available: [] };
+    const data = await res.json();
+    const ids = (Array.isArray(data?.data) ? data.data : [])
+      .map((item) => item?.id)
+      .filter((id) => typeof id === 'string' && !NON_CHAT_MODEL_RE.test(id) && VISION_MODEL_RE.test(id));
+
+    for (const preferred of PREFERRED_VISION_MODEL_ORDER) {
+      if (ids.includes(preferred)) {
+        return { selected: preferred, available: ids };
+      }
+    }
+    return { selected: ids[0] || null, available: ids };
+  } catch {
+    return { selected: null, available: [] };
+  }
+}
+
 export function getAIConfig(env = process.env, overrides = {}) {
   const apiKey = (overrides.apiKey || env.AI_API_KEY || '').trim();
   const rawBaseUrl = (overrides.baseUrl || env.AI_API_BASE_URL || DEFAULT_BASE_URL).trim();
   const baseUrl = rawBaseUrl.replace(/\/+$/, '');
   const model = (overrides.model || env.AI_MODEL || DEFAULT_MODEL).trim();
+  const visionModel = (overrides.visionModel || env.AI_VISION_MODEL || '').trim();
 
   return {
     apiKey,
     baseUrl,
     model,
+    visionModel,
     isConfigured: Boolean(apiKey && apiKey !== 'your_api_key_here'),
   };
 }
@@ -104,7 +143,7 @@ export async function readJsonBody(req) {
     let raw = '';
     req.on('data', (chunk) => {
       raw += chunk;
-      if (raw.length > 2 * 1024 * 1024) {
+      if (raw.length > 10 * 1024 * 1024) {
         reject(new Error('Request payload too large'));
       }
     });
@@ -165,6 +204,83 @@ export async function handleHealthRequest(req, res, env = process.env) {
   });
 }
 
+function isMeaningfulOcrText(rawText) {
+  const text = (rawText || '').trim();
+  if (!text) return false;
+
+  const realWords = text.match(/[A-Za-z]{3,}/g) || [];
+  if (realWords.length < 4) return false;
+
+  const nonSpace = text.replace(/\s+/g, '');
+  const alphaDigits = text.match(/[A-Za-z0-9]/g) || [];
+  const alphaRatio = nonSpace.length > 0 ? alphaDigits.length / nonSpace.length : 0;
+
+  return alphaRatio >= 0.5;
+}
+
+function sendDirectSseMessage(res, content) {
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.write(`data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`);
+  res.write('data: [DONE]\n\n');
+  res.end();
+}
+
+function buildUpstreamMessages(messages, systemPrompt, useVision) {
+  const formatted = [];
+  if (systemPrompt && systemPrompt.trim()) {
+    formatted.push({ role: 'system', content: systemPrompt.trim() });
+  }
+
+  for (const msg of messages) {
+    if (!msg || (msg.role !== 'user' && msg.role !== 'assistant' && msg.role !== 'system')) {
+      continue;
+    }
+
+    const hasImageData =
+      typeof msg.imageDataUrl === 'string' && msg.imageDataUrl.startsWith('data:image/');
+    const rawOcr = typeof msg.ocrText === 'string' ? msg.ocrText.trim() : '';
+    const ocrText = isMeaningfulOcrText(rawOcr) ? rawOcr : '';
+    const imageName = typeof msg.imageName === 'string' && msg.imageName.trim()
+      ? msg.imageName.trim()
+      : 'job-poster';
+    const baseText =
+      typeof msg.content === 'string' && msg.content.trim()
+        ? msg.content.trim()
+        : 'Please analyze this job poster image and tell me if it is real or fake with detailed reasons.';
+
+    if (hasImageData && useVision) {
+      const visionInstruction =
+        '[Instruction: First verify whether this image is actually a job poster, job posting, offer letter, or recruiter message. If it is NOT job-related (e.g., a portrait, selfie, person photo, meme, or unrelated image), do NOT give a job Verdict — reply only that this is not a job poster and ask for a job poster image or job description.]';
+      const combinedText = ocrText
+        ? `${baseText}\n\n${visionInstruction}\n\n[OCR-extracted text from image (${imageName}) for reference]:\n${ocrText}`
+        : `${baseText}\n\n${visionInstruction}`;
+      formatted.push({
+        role: msg.role,
+        content: [
+          { type: 'text', text: combinedText },
+          { type: 'image_url', image_url: { url: msg.imageDataUrl } },
+        ],
+      });
+    } else if (hasImageData) {
+      const ocrBlock = ocrText
+        ? `[Extracted Text From Uploaded Image (${imageName})]:\n${ocrText}\n\n[Instruction: First check if this extracted text is actually a job posting, job poster, internship offer, or recruiter message. If it is NOT job-related, DO NOT give a job Verdict — reply ONLY with "**Not a Job Poster:** This image does not appear to be a job posting, offer letter, or recruiter message. Please upload a clear job poster image or paste a job description to scan."]`
+        : `[System Note: The user uploaded an image named "${imageName}", and no readable job posting text was detected inside it. Do NOT give a job Verdict — inform the user that this is not a readable job poster and ask them to upload a clear job poster image or paste a job description.]`;
+      formatted.push({
+        role: msg.role,
+        content: `${baseText}\n\n${ocrBlock}`,
+      });
+    } else if (typeof msg.content === 'string') {
+      formatted.push({ role: msg.role, content: msg.content });
+    }
+  }
+
+  return formatted;
+}
+
 export async function handleChatRequest(req, res, env = process.env) {
   let body;
   try {
@@ -191,15 +307,9 @@ export async function handleChatRequest(req, res, env = process.env) {
     });
   }
 
-  const formattedMessages = [];
-  if (systemPrompt && systemPrompt.trim()) {
-    formattedMessages.push({ role: 'system', content: systemPrompt.trim() });
-  }
-  for (const msg of messages) {
-    if (msg && (msg.role === 'user' || msg.role === 'assistant' || msg.role === 'system') && typeof msg.content === 'string') {
-      formattedMessages.push({ role: msg.role, content: msg.content });
-    }
-  }
+  const hasImages = messages.some(
+    (msg) => typeof msg?.imageDataUrl === 'string' && msg.imageDataUrl.startsWith('data:image/')
+  );
 
   const controller = new AbortController();
   req.on('close', () => {
@@ -209,9 +319,29 @@ export async function handleChatRequest(req, res, env = process.env) {
   });
 
   const cacheKey = `${config.baseUrl}::${config.model}`;
-  const effectiveModel = resolvedModelCache.get(cacheKey) || config.model;
+  let effectiveModel = resolvedModelCache.get(cacheKey) || config.model;
+  let useVision = false;
 
-  const sendUpstreamChat = (targetModel) =>
+  if (hasImages) {
+    if (config.visionModel) {
+      effectiveModel = config.visionModel;
+      useVision = true;
+    } else if (resolvedVisionModelCache.has(cacheKey)) {
+      effectiveModel = resolvedVisionModelCache.get(cacheKey);
+      useVision = true;
+    } else if (VISION_MODEL_RE.test(effectiveModel)) {
+      useVision = true;
+    } else {
+      const { selected } = await discoverAvailableVisionModel(config, controller.signal);
+      if (selected) {
+        resolvedVisionModelCache.set(cacheKey, selected);
+        effectiveModel = selected;
+        useVision = true;
+      }
+    }
+  }
+
+  const sendUpstreamChat = (targetModel, formattedMessages) =>
     fetch(`${config.baseUrl}/chat/completions`, {
       method: 'POST',
       headers: {
@@ -228,19 +358,53 @@ export async function handleChatRequest(req, res, env = process.env) {
     });
 
   try {
-    let upstreamResponse = await sendUpstreamChat(effectiveModel);
+    const lastUserMessage = [...messages].reverse().find((m) => m?.role === 'user');
+    const lastMsgHasImage =
+      typeof lastUserMessage?.imageDataUrl === 'string' &&
+      lastUserMessage.imageDataUrl.startsWith('data:image/');
+    const lastMsgValidOcr = isMeaningfulOcrText(lastUserMessage?.ocrText);
 
-    // If configured model isn't enabled on this account (404), auto-discover an available chat model
-    if (upstreamResponse.status === 404) {
-      const { selected, available } = await discoverAvailableChatModel(config, controller.signal);
-      if (selected) {
-        resolvedModelCache.set(cacheKey, selected);
-        upstreamResponse = await sendUpstreamChat(selected);
-      } else if (available.length > 0) {
-        const errorText = await upstreamResponse.text();
-        return sendJson(res, 404, {
-          error: `${buildFriendlyErrorMessage(404, errorText)} Available models: ${available.slice(0, 8).join(', ')}`,
-        });
+    if (lastMsgHasImage && !useVision && !lastMsgValidOcr) {
+      return sendDirectSseMessage(
+        res,
+        '**Not a Job Poster Detected**\n\nThis image does not appear to contain a readable job posting, job poster, offer letter, or recruiter message.\n\n**JobCheck AI only analyzes job-related postings and posters.** Please upload a clear job poster screenshot or paste the job description text to check if it is real or fake.'
+      );
+    }
+
+    let upstreamMessages = buildUpstreamMessages(messages, systemPrompt, useVision);
+    let upstreamResponse = await sendUpstreamChat(effectiveModel, upstreamMessages);
+
+    // If configured model isn't enabled or doesn't support vision, auto-discover a compatible model
+    if (
+      upstreamResponse.status === 404 ||
+      (useVision && upstreamResponse.status === 400)
+    ) {
+      if (useVision) {
+        const { selected } = await discoverAvailableVisionModel(config, controller.signal);
+        if (selected && selected !== effectiveModel) {
+          resolvedVisionModelCache.set(cacheKey, selected);
+          effectiveModel = selected;
+          upstreamResponse = await sendUpstreamChat(selected, upstreamMessages);
+        } else {
+          // Fall back to OCR text + available text chat model
+          useVision = false;
+          upstreamMessages = buildUpstreamMessages(messages, systemPrompt, false);
+          effectiveModel = resolvedModelCache.get(cacheKey) || config.model;
+          upstreamResponse = await sendUpstreamChat(effectiveModel, upstreamMessages);
+        }
+      }
+
+      if (upstreamResponse.status === 404) {
+        const { selected, available } = await discoverAvailableChatModel(config, controller.signal);
+        if (selected && selected !== effectiveModel) {
+          resolvedModelCache.set(cacheKey, selected);
+          upstreamResponse = await sendUpstreamChat(selected, upstreamMessages);
+        } else if (available.length > 0) {
+          const errorText = await upstreamResponse.text();
+          return sendJson(res, 404, {
+            error: `${buildFriendlyErrorMessage(404, errorText)} Available models: ${available.slice(0, 8).join(', ')}`,
+          });
+        }
       }
     }
 

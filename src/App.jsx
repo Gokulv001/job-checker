@@ -12,9 +12,11 @@ import { SettingsModal } from './components/Modals/SettingsModal';
 import { ProfileModal } from './components/Modals/ProfileModal';
 import { LogoutConfirmModal } from './components/Modals/LogoutConfirmModal';
 import { LandingPage } from './components/Auth/LandingPage';
+import { AboutPage } from './components/Auth/AboutPage';
 import { LoginPage } from './components/Auth/LoginPage';
 import { RegisterPage } from './components/Auth/RegisterPage';
 import { AuthLoader } from './components/Auth/AuthLoader';
+import { SuccessToast } from './components/Common/SuccessToast';
 import { logoutFromFirebase } from './services/firebaseAuth';
 
 function ChatWorkspace({ onLogout }) {
@@ -142,11 +144,22 @@ function ChatWorkspace({ onLogout }) {
 function AppRouter() {
   const [page, setPage] = useState('landing');
   const [authMode, setAuthMode] = useState('login');
+  const [toast, setToast] = useState(null);
   const { profile, stopGenerating, setAuthProfile, createNewChat } = useChat();
 
   const handleAuthSuccess = (mode, userProfile) => {
     setAuthMode(mode);
     setAuthProfile(userProfile);
+    const displayName = userProfile?.name || userProfile?.email || 'Operator';
+    setToast({
+      id: Date.now(),
+      tag: mode === 'register' ? 'REGISTER // SUCCESS' : 'AUTH // LOGIN SUCCESS',
+      title: mode === 'register' ? 'Registration Successful' : 'Login Successful',
+      message:
+        mode === 'register'
+          ? `Account created! Welcome, ${displayName}.`
+          : `Welcome back, ${displayName}!`,
+    });
     setPage('auth-loading');
   };
 
@@ -154,50 +167,70 @@ function AppRouter() {
     setPage('chat');
   }, []);
 
-  if (page === 'landing') {
-    return <LandingPage onGetStarted={() => setPage('login')} />;
-  }
+  const handleCloseToast = useCallback(() => {
+    setToast(null);
+  }, []);
 
-  if (page === 'login') {
-    return (
+  let activeView;
+
+  if (page === 'landing') {
+    activeView = (
+      <LandingPage
+        onGetStarted={() => setPage('login')}
+        onAbout={() => setPage('about')}
+      />
+    );
+  } else if (page === 'about') {
+    activeView = (
+      <AboutPage
+        onBack={() => setPage('landing')}
+        onGetStarted={() => setPage('login')}
+      />
+    );
+  } else if (page === 'login') {
+    activeView = (
       <LoginPage
         onBack={() => setPage('landing')}
         onGoToRegister={() => setPage('register')}
         onLoginSuccess={(userProfile) => handleAuthSuccess('login', userProfile)}
       />
     );
-  }
-
-  if (page === 'register') {
-    return (
+  } else if (page === 'register') {
+    activeView = (
       <RegisterPage
         onBack={() => setPage('landing')}
         onGoToLogin={() => setPage('login')}
         onRegisterSuccess={(userProfile) => handleAuthSuccess('register', userProfile)}
       />
     );
-  }
-
-  if (page === 'auth-loading') {
-    return (
+  } else if (page === 'auth-loading') {
+    activeView = (
       <AuthLoader
         mode={authMode}
         userName={profile?.name}
         onComplete={handleAuthLoaderComplete}
       />
     );
+  } else {
+    activeView = (
+      <ChatWorkspace
+        onLogout={() => {
+          stopGenerating();
+          createNewChat();
+          setAuthProfile(null);
+          setToast(null);
+          logoutFromFirebase();
+          setPage('landing');
+        }}
+      />
+    );
   }
 
   return (
-    <ChatWorkspace
-      onLogout={() => {
-        stopGenerating();
-        createNewChat();
-        setAuthProfile(null);
-        logoutFromFirebase();
-        setPage('landing');
-      }}
-    />
+    <>
+      {activeView}
+      <SuccessToast toast={toast} onClose={handleCloseToast} />
+    </>
   );
 }
 

@@ -157,7 +157,7 @@ export function LoginPage({ onBack, onGoToRegister, onLoginSuccess }) {
             </div>
 
             <h1 className="mt-4 font-display text-xl font-bold tracking-wider text-slate-900 uppercase dark:text-white">
-              {mode === 'forgot' ? 'Reset Password' : 'Player Login'}
+              {mode === 'forgot' ? 'Reset Password' : 'User Login'}
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               {mode === 'forgot'

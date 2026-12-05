@@ -29,6 +29,7 @@ export function ChatProvider({ children }) {
 
   const abortControllerRef = useRef(null);
   const scanTimerRef = useRef(null);
+  const activeSendSeqRef = useRef(0);
   const conversationsRef = useRef(conversations);
 
   const clearScanTimer = useCallback(() => {
@@ -79,6 +80,7 @@ export function ChatProvider({ children }) {
   }, [conversations, searchQuery]);
 
   const stopGenerating = useCallback(() => {
+    activeSendSeqRef.current += 1;
     clearScanTimer();
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
@@ -243,9 +245,14 @@ export function ChatProvider({ children }) {
   );
 
   const sendMessage = useCallback(
-    async (rawText) => {
-      const content = rawText.trim();
-      if (!content || isGenerating || isScanning) return;
+    async (rawText = '', imageAttachment = null) => {
+      const trimmedText = (rawText || '').trim();
+      const hasImage = Boolean(imageAttachment?.dataUrl);
+      if ((!trimmedText && !hasImage) || isGenerating || isScanning) return;
+
+      const content =
+        trimmedText ||
+        'Please analyze this job poster image and tell me if the job is real or fake with detailed reasons.';
 
       clearScanTimer();
       setIsScanning(true);
@@ -255,10 +262,20 @@ export function ChatProvider({ children }) {
       }, SCAN_DELAY_MS);
 
       const now = Date.now();
+      const sendSeq = ++activeSendSeqRef.current;
       const userMsg = {
         id: generateId(),
         role: 'user',
         content,
+        ...(hasImage
+          ? {
+              image: {
+                dataUrl: imageAttachment.dataUrl,
+                name: imageAttachment.name || 'job-poster.jpg',
+                ocrText: imageAttachment.ocrText || '',
+              },
+            }
+          : {}),
         createdAt: now,
       };
       const assistantMsg = {
@@ -305,13 +322,48 @@ export function ChatProvider({ children }) {
         );
       }
 
-      const historyForApi = [...existingMessages, userMsg];
+      let resolvedUserMsg = userMsg;
+      if (hasImage && !userMsg.image.ocrText && imageAttachment.ocrPromise) {
+        setIsGenerating(true);
+        setIsWaitingForFirstToken(true);
+        const extractedText = await imageAttachment.ocrPromise;
+        if (activeSendSeqRef.current !== sendSeq) {
+          return;
+        }
+        resolvedUserMsg = {
+          ...userMsg,
+          image: {
+            ...userMsg.image,
+            ocrText: extractedText || '',
+          },
+        };
+        setConversations((prev) =>
+          prev.map((chat) =>
+            chat.id === targetChatId
+              ? {
+                  ...chat,
+                  messages: chat.messages.map((m) =>
+                    m.id === userMsg.id ? resolvedUserMsg : m
+                  ),
+                }
+              : chat
+          )
+        );
+      }
+
+      const historyForApi = [...existingMessages, resolvedUserMsg];
 
       await runCompletion({
         chatId: targetChatId,
         historyForApi,
         assistantMsgId: assistantMsg.id,
-        userPromptForTitle: content,
+        userPromptForTitle:
+          trimmedText ||
+          (resolvedUserMsg.image?.ocrText
+            ? resolvedUserMsg.image.ocrText.slice(0, 120)
+            : hasImage
+              ? 'Image Verification Check'
+              : content),
         shouldAutoTitle: isBrandNewChat,
       });
     },
