@@ -141,13 +141,91 @@ function ChatWorkspace({ onLogout }) {
   );
 }
 
+const ROUTES = {
+  landing: '/',
+  about: '/about',
+  login: '/login',
+  register: '/register',
+  'auth-loading': '/auth-loading',
+  chat: '/chat',
+};
+
+const ROUTE_TITLES = {
+  landing: 'JobCheck AI — Real vs Fake Job Analyzer',
+  about: 'About — AI Fake Job Poster Detector | JobCheck AI',
+  login: 'Login — JobCheck AI',
+  register: 'Register — JobCheck AI',
+  'auth-loading': 'Entering Command Center — JobCheck AI',
+  chat: 'Scanner Workspace — JobCheck AI',
+};
+
+function getPageFromPathname(pathname) {
+  const normalized = pathname && pathname.length > 1 ? pathname.replace(/\/+$/, '') : '/';
+  const match = Object.entries(ROUTES).find(([, path]) => path === normalized);
+  return match ? match[0] : null;
+}
+
 function AppRouter() {
-  const [page, setPage] = useState('landing');
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const [page, setPage] = useState(() => {
+    const matched = getPageFromPathname(window.location.pathname);
+    if (!matched || matched === 'chat' || matched === 'auth-loading') {
+      return matched === 'chat' || matched === 'auth-loading' ? 'login' : 'landing';
+    }
+    return matched;
+  });
   const [authMode, setAuthMode] = useState('login');
   const [toast, setToast] = useState(null);
   const { profile, stopGenerating, setAuthProfile, createNewChat } = useChat();
 
+  const navigateTo = useCallback((nextPage, { replace = false } = {}) => {
+    const targetPath = ROUTES[nextPage] || ROUTES.landing;
+    const resolvedPage = ROUTES[nextPage] ? nextPage : 'landing';
+    setPage(resolvedPage);
+    if (window.location.pathname !== targetPath) {
+      if (replace) {
+        window.history.replaceState({ page: resolvedPage }, '', targetPath);
+      } else {
+        window.history.pushState({ page: resolvedPage }, '', targetPath);
+      }
+    }
+  }, []);
+
+  // Normalize unknown or guarded initial URL paths & sync document title
+  useEffect(() => {
+    const matched = getPageFromPathname(window.location.pathname);
+    if (!matched) {
+      window.history.replaceState({ page: 'landing' }, '', ROUTES.landing);
+    } else if ((matched === 'chat' || matched === 'auth-loading') && !isAuthenticated) {
+      window.history.replaceState({ page: 'login' }, '', ROUTES.login);
+    }
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    document.title = ROUTE_TITLES[page] || ROUTE_TITLES.landing;
+  }, [page]);
+
+  // Support browser Back / Forward buttons
+  useEffect(() => {
+    const handlePopState = () => {
+      const matched = getPageFromPathname(window.location.pathname);
+      if (!matched) {
+        navigateTo('landing', { replace: true });
+        return;
+      }
+      if ((matched === 'chat' || matched === 'auth-loading') && !isAuthenticated) {
+        navigateTo('login', { replace: true });
+        return;
+      }
+      setPage(matched);
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [isAuthenticated, navigateTo]);
+
   const handleAuthSuccess = (mode, userProfile) => {
+    setIsAuthenticated(true);
     setAuthMode(mode);
     setAuthProfile(userProfile);
     const displayName = userProfile?.name || userProfile?.email || 'Operator';
@@ -160,12 +238,12 @@ function AppRouter() {
           ? `Account created! Welcome, ${displayName}.`
           : `Welcome back, ${displayName}!`,
     });
-    setPage('auth-loading');
+    navigateTo('auth-loading');
   };
 
   const handleAuthLoaderComplete = useCallback(() => {
-    setPage('chat');
-  }, []);
+    navigateTo('chat', { replace: true });
+  }, [navigateTo]);
 
   const handleCloseToast = useCallback(() => {
     setToast(null);
@@ -176,30 +254,30 @@ function AppRouter() {
   if (page === 'landing') {
     activeView = (
       <LandingPage
-        onGetStarted={() => setPage('login')}
-        onAbout={() => setPage('about')}
+        onGetStarted={() => navigateTo(isAuthenticated ? 'chat' : 'login')}
+        onAbout={() => navigateTo('about')}
       />
     );
   } else if (page === 'about') {
     activeView = (
       <AboutPage
-        onBack={() => setPage('landing')}
-        onGetStarted={() => setPage('login')}
+        onBack={() => navigateTo('landing')}
+        onGetStarted={() => navigateTo(isAuthenticated ? 'chat' : 'login')}
       />
     );
   } else if (page === 'login') {
     activeView = (
       <LoginPage
-        onBack={() => setPage('landing')}
-        onGoToRegister={() => setPage('register')}
+        onBack={() => navigateTo('landing')}
+        onGoToRegister={() => navigateTo('register')}
         onLoginSuccess={(userProfile) => handleAuthSuccess('login', userProfile)}
       />
     );
   } else if (page === 'register') {
     activeView = (
       <RegisterPage
-        onBack={() => setPage('landing')}
-        onGoToLogin={() => setPage('login')}
+        onBack={() => navigateTo('landing')}
+        onGoToLogin={() => navigateTo('login')}
         onRegisterSuccess={(userProfile) => handleAuthSuccess('register', userProfile)}
       />
     );
@@ -217,10 +295,11 @@ function AppRouter() {
         onLogout={() => {
           stopGenerating();
           createNewChat();
+          setIsAuthenticated(false);
           setAuthProfile(null);
           setToast(null);
           logoutFromFirebase();
-          setPage('landing');
+          navigateTo('landing', { replace: true });
         }}
       />
     );
